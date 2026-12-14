@@ -19,7 +19,7 @@ flowchart LR
         B1["Triggered by workflow_run\nFetch @sha256 Digest"] --> B2["Pin Digest in zarf.yaml & deploy/\nRun zarf dev lint ."]
         B2 --> B3["zarf package create\n(Manifests + Image + Syft SBOM)"]
         B3 --> B4["zarf package sign --keyless\n+ SLSA Provenance + trusted_root.json"]
-        B4 --> B5["Publish Full & Skeleton OCI to GHCR\n+ GitHub Release Assets"]
+        B4 --> B5["Publish Zarf OCI to GHCR\n+ GitHub Release Assets"]
     end
 
     subgraph C["3. Consumer Verification (Online or Offline)"]
@@ -56,7 +56,7 @@ flowchart LR
 2. **Immutable digest pinning:** `zarf-evidence-addon.yml` resolves the exact `ghcr.io/<owner>/<repo>@sha256:...` digest without rebuilding the container image.
 3. **Sigstore keyless signing (`zarf.bundle.sig`):** Uses GitHub Actions OIDC (`id-token: write`) and generates `trusted_root.json` for offline verification.
 4. **Transient supply chain metadata:** Attaches SLSA Build Provenance (`actions/attest-build-provenance`), Syft SBOMs (`zarf package inspect sbom`), and OCI manifest digests (`zarf package inspect digest`).
-5. **Full + Skeleton OCI packaging:** Publishes both the self-contained airgap package and a lightweight `<version>-skeleton` OCI package to GHCR.
+5. **OCI distribution:** Publishes the signed `v1beta1` Zarf package to GHCR alongside GitHub Release assets.
 
 ---
 

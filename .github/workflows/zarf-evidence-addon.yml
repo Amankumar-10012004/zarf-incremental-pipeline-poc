@@ -57,8 +57,10 @@ jobs:
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
             TAG="${{ inputs.release_tag }}"
+          elif [ "${{ github.event_name }}" = "workflow_run" ] && [[ "${{ github.event.workflow_run.head_branch }}" == v* ]]; then
+            TAG="${{ github.event.workflow_run.head_branch }}"
           else
-            TAG="$(git tag --points-at HEAD | grep '^v' | head -n 1 || true)"
+            TAG=""
           fi
 
           if [ -n "$TAG" ]; then
@@ -162,11 +164,10 @@ jobs:
           zarf package inspect digest "${{ steps.pkg.outputs.pkg_file }}" > dist/package-digest.txt
           cat dist/package-digest.txt
 
-      - name: Publish full Zarf package and skeleton package to GHCR
+      - name: Publish signed Zarf package to GHCR
         if: steps.meta.outputs.is_release == 'true'
         run: |
           zarf package publish "${{ steps.pkg.outputs.pkg_file }}" "oci://ghcr.io/${{ steps.meta.outputs.owner }}"
-          zarf package publish . "oci://ghcr.io/${{ steps.meta.outputs.owner }}" --tag "${{ steps.meta.outputs.pkg_version }}-skeleton"
 
       - name: Upload dist artifacts for inspection
         uses: actions/upload-artifact@v4
@@ -196,8 +197,7 @@ jobs:
 
           - **Pinned Container Image:** \`${{ steps.image.outputs.image_ref }}\`
           - **Zarf Package OCI Digest:** \`${PKG_DIGEST}\`
-          - **Full Zarf OCI Package:** \`oci://ghcr.io/${{ steps.meta.outputs.owner }}/zarf-incremental-pipeline-poc:${{ steps.meta.outputs.pkg_version }}\`
-          - **Skeleton OCI Package:** \`oci://ghcr.io/${{ steps.meta.outputs.owner }}/zarf-incremental-pipeline-poc:${{ steps.meta.outputs.pkg_version }}-skeleton\`
+          - **Zarf OCI Package:** \`oci://ghcr.io/${{ steps.meta.outputs.owner }}/zarf-incremental-pipeline-poc:${{ steps.meta.outputs.pkg_version }}\`
 
           See [VERIFY.md](https://github.com/${{ github.repository }}/blob/${TAG}/VERIFY.md) for online and offline verification commands.
           EOF

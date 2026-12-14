@@ -88,12 +88,11 @@ zarf dev lint .
    - Offline Sigstore trust root via `zarf tools trusted-root create --with-default-services --out dist/trusted_root.json`
    - Extracted SBOMs via `zarf package inspect sbom "${PKG_FILE}" --output dist/sboms`
    - Package OCI digest via `zarf package inspect digest "${PKG_FILE}"`
-4. **Publish to GHCR** (full signed package + lightweight skeleton OCI package):
+4. **Publish to GHCR** (`zarf package publish` does not take `--confirm`):
    ```bash
    zarf package publish "${PKG_FILE}" "oci://ghcr.io/${OWNER}"
-   zarf package publish . "oci://ghcr.io/${OWNER}" --tag "${PKG_VERSION}-skeleton"
    ```
-   Note: `zarf package publish` does not take `--confirm`.
+   *(Note: `zarf package publish .` skeleton packaging only supports legacy `v1alpha1`; in `zarf.dev/v1beta1`, reusable remote components use `kind: ZarfComponentConfig` via `zarf component publish`.)*
 5. **Attach assets to GitHub Release** using `gh release create` / `gh release upload`.
 
 ---

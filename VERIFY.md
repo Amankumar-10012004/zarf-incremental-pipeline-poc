@@ -24,12 +24,6 @@ gh release download <TAG> --repo Amankumar-10012004/zarf-incremental-pipeline-po
 zarf package pull oci://ghcr.io/amankumar-10012004/zarf-incremental-pipeline-poc:<VERSION> -o .
 ```
 
-To inspect or reuse only the manifests and metadata without downloading image blobs (Skeleton OCI Package):
-
-```bash
-zarf package pull oci://ghcr.io/amankumar-10012004/zarf-incremental-pipeline-poc:<VERSION>-skeleton -o ./skeleton
-```
-
 ---
 
 ## 2. Verify the Zarf Package Sigstore Signature
