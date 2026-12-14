@@ -1,0 +1,21 @@
+apiVersion: zarf.dev/v1beta1
+kind: ZarfPackageConfig
+metadata:
+  name: zarf-incremental-pipeline-poc
+  version: 0.1.0
+  description: Incremental Zarf packaging and Sigstore verification POC for an existing CI pipeline
+
+attachments:
+  readme: README.md
+
+components:
+  - name: app
+    description: Tiny Go HTTP microservice with /healthz endpoint and Kubernetes manifests
+    manifests:
+      - name: incremental-demo
+        namespace: incremental-demo
+        files:
+          - deploy/deployment.yaml
+          - deploy/service.yaml
+    images:
+      - name: ghcr.io/amankumar-10012004/zarf-incremental-pipeline-poc:latest
