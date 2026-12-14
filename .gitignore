@@ -1,0 +1,7 @@
+dist/
+sbom-out/
+build-metadata/
+*.tar.zst
+trusted_root.json
+package-digest.txt
+*.exe
