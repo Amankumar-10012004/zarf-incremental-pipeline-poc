@@ -1,0 +1,220 @@
+name: Incremental Zarf & Verification Layer
+
+on:
+  workflow_run:
+    workflows:
+      - "Existing CI Build"
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: "Optional immutable image ref (ghcr.io/<owner>/<repo>@sha256:...)"
+        required: false
+        type: string
+      release_tag:
+        description: "Optional release tag (e.g. v0.1.0) to publish GHCR and GitHub Release assets"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+env:
+  ZARF_VERSION: "v1.0.1"
+
+jobs:
+  zarf-evidence-addon:
+    name: Package, Sign, and Attest Existing Build
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Determine checkout target
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            echo "sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository at built commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "owner=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "repo=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="$(git tag --points-at HEAD | grep '^v' | head -n 1 || true)"
+          fi
+
+          if [ -n "$TAG" ]; then
+            PKG_VERSION="${TAG#v}"
+            IS_RELEASE="true"
+          else
+            SHORT_SHA="$(git rev-parse --short HEAD)"
+            PKG_VERSION="0.1.0-dev.${SHORT_SHA}"
+            IS_RELEASE="false"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Zarf CLI
+        uses: zarf-dev/setup-zarf@v1.0.1
+        with:
+          version: ${{ env.ZARF_VERSION }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch published image digest without rebuilding
+        id: image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE_REF="${{ inputs.image_ref }}"
+
+          if [ -z "$IMAGE_REF" ] && [ "${{ github.event_name }}" = "workflow_run" ]; then
+            if gh run download "${{ github.event.workflow_run.id }}" -n build-metadata -D /tmp/build-metadata 2>/dev/null; then
+              IMAGE_REF="$(jq -r '.image_ref // empty' /tmp/build-metadata/image.json)"
+            fi
+          fi
+
+          if [ -z "$IMAGE_REF" ]; then
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            LOOKUP_TAG="${{ steps.meta.outputs.tag }}"
+            if [ -z "$LOOKUP_TAG" ]; then
+              LOOKUP_TAG="sha-${SHORT_SHA}"
+            fi
+            DIGEST="$(docker buildx imagetools inspect "ghcr.io/${{ steps.meta.outputs.repo }}:${LOOKUP_TAG}" --format '{{ json . }}' | jq -r '.manifest.digest')"
+            IMAGE_REF="ghcr.io/${{ steps.meta.outputs.repo }}@${DIGEST}"
+          fi
+
+          if ! echo "$IMAGE_REF" | grep -qE '^ghcr\.io/.+@sha256:[a-f0-9]{64}$'; then
+            echo "Error: expected immutable digest reference, got '${IMAGE_REF}'"
+            exit 1
+          fi
+
+          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          echo "Using immutable image reference: ${IMAGE_REF}"
+
+      - name: Pin immutable image digest and lint zarf.yaml
+        run: |
+          IMAGE_REF="${{ steps.image.outputs.image_ref }}" \
+          PKG_VERSION="${{ steps.meta.outputs.pkg_version }}" \
+            yq -i '.metadata.version = strenv(PKG_VERSION) | .components[0].images[0].name = strenv(IMAGE_REF)' zarf.yaml
+
+          IMAGE_REF="${{ steps.image.outputs.image_ref }}" \
+            yq -i '.spec.template.spec.containers[0].image = strenv(IMAGE_REF)' deploy/deployment.yaml
+
+          zarf dev lint .
+
+      - name: Create Zarf package (with manifests, image, and Syft SBOM)
+        id: pkg
+        run: |
+          mkdir -p dist
+          zarf package create . -o dist --confirm
+          PKG_FILE="$(ls dist/zarf-package-*.tar.zst | head -n 1)"
+          if [ -z "$PKG_FILE" ]; then
+            echo "Error: Zarf package tarball not found in dist/"
+            exit 1
+          fi
+          echo "pkg_file=${PKG_FILE}" >> "$GITHUB_OUTPUT"
+          echo "Created Zarf package: ${PKG_FILE}"
+
+      - name: Sign Zarf package with Sigstore keyless OIDC
+        run: |
+          zarf package sign "${{ steps.pkg.outputs.pkg_file }}" --keyless --overwrite --confirm
+
+      - name: Generate SLSA Build Provenance for Zarf package
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.pkg.outputs.pkg_file }}
+
+      - name: Generate Sigstore TrustedRoot for offline verification
+        run: |
+          zarf tools trusted-root create --with-default-services --out dist/trusted_root.json
+
+      - name: Extract bundled SBOMs and package digest
+        run: |
+          mkdir -p dist/sboms
+          zarf package inspect sbom "${{ steps.pkg.outputs.pkg_file }}" --output dist/sboms
+          tar -czf dist/sboms.tar.gz -C dist/sboms .
+          zarf package inspect digest "${{ steps.pkg.outputs.pkg_file }}" > dist/package-digest.txt
+          cat dist/package-digest.txt
+
+      - name: Publish full Zarf package and skeleton package to GHCR
+        if: steps.meta.outputs.is_release == 'true'
+        run: |
+          zarf package publish "${{ steps.pkg.outputs.pkg_file }}" "oci://ghcr.io/${{ steps.meta.outputs.owner }}"
+          zarf package publish . "oci://ghcr.io/${{ steps.meta.outputs.owner }}" --tag "${{ steps.meta.outputs.pkg_version }}-skeleton"
+
+      - name: Upload dist artifacts for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: zarf-release-evidence
+          path: |
+            dist/*.tar.zst
+            dist/trusted_root.json
+            dist/package-digest.txt
+            dist/sboms.tar.gz
+          retention-days: 14
+
+      - name: Publish assets to GitHub Release
+        if: steps.meta.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PKG_FILE="${{ steps.pkg.outputs.pkg_file }}"
+          PKG_DIGEST="$(cat dist/package-digest.txt)"
+          NOTES_FILE="dist/release-notes.md"
+
+          cat <<EOF > "$NOTES_FILE"
+          ## Verifiable Release Handoff (${TAG})
+
+          This release was packaged and signed incrementally on top of the existing CI container build.
+
+          - **Pinned Container Image:** \`${{ steps.image.outputs.image_ref }}\`
+          - **Zarf Package OCI Digest:** \`${PKG_DIGEST}\`
+          - **Full Zarf OCI Package:** \`oci://ghcr.io/${{ steps.meta.outputs.owner }}/zarf-incremental-pipeline-poc:${{ steps.meta.outputs.pkg_version }}\`
+          - **Skeleton OCI Package:** \`oci://ghcr.io/${{ steps.meta.outputs.owner }}/zarf-incremental-pipeline-poc:${{ steps.meta.outputs.pkg_version }}-skeleton\`
+
+          See [VERIFY.md](https://github.com/${{ github.repository }}/blob/${TAG}/VERIFY.md) for online and offline verification commands.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$PKG_FILE" \
+              dist/trusted_root.json \
+              dist/package-digest.txt \
+              dist/sboms.tar.gz \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$PKG_FILE" \
+              dist/trusted_root.json \
+              dist/package-digest.txt \
+              dist/sboms.tar.gz \
+              --title "Release ${TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi
